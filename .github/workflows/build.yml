@@ -1,9 +1,6 @@
+
 name: Build
 
-# Every push is linted and tested, and the recovery is built for every
-# device in devices/, each image zipped. A tag starting with v publishes
-# those zips as a release, each shown as the phone it is for. Run by hand,
-# it can build for one device alone.
 on:
   push:
     branches: ["**"]
@@ -11,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       device:
-        description: The codename of the one device to build for; every device when empty
+        description: Device codename (empty for all devices)
         required: false
         default: "fuxi"
 
@@ -26,18 +23,13 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # A release goes by its tag to whoever downloads it, and a build by the
-  # version built into it, which is what it holds against the newest
-  # release's tag when it looks for an update: a tag naming another
-  # version than the one built would have every phone find an update in
-  # the very build it runs. Such a tag publishes nothing.
   tag:
-    name: Check that the tag names the version built
+    name: Check release version
     if: github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      - name: Hold the tag against the workspace's version
+      - name: Validate tag
         run: |
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
           if [ "$GITHUB_REF_NAME" != "v$version" ]; then
@@ -51,10 +43,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
+
       - name: Lint what runs on the computer
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
       - name: Test
         run: cargo test --locked --workspace
+
       - name: Lint what runs on the phone
         run: cargo ndk -t arm64-v8a --platform 30 clippy --locked --workspace --all-targets -- -D warnings
 
@@ -64,21 +59,24 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
+
       - name: Build the recovery service for the phone
         run: cargo ndk -t arm64-v8a --platform 30 build --locked --release -p skyward
-      # It runs as a second system's first program, before any library is
-      # there to load.
+
       - name: Build the second system's first program, static
         env:
           RUSTFLAGS: -C target-feature=+crt-static
         run: cargo ndk -t arm64-v8a --platform 30 build --locked --release -p skyward-system-init --target-dir target/system-init
+
       - name: Build the packer
         run: cargo build --locked --release -p skyward-pack
-      - name: Gather them
+
+      - name: Gather tools
         run: |
           mkdir tools
           cp target/aarch64-linux-android/release/skyward target/release/skyward-pack tools/
           cp target/system-init/aarch64-linux-android/release/system-init tools/
+
       - uses: actions/upload-artifact@v7
         with:
           name: tools
@@ -93,6 +91,7 @@ jobs:
       devices: ${{ steps.list.outputs.devices }}
     steps:
       - uses: actions/checkout@v7
+
       - id: list
         env:
           DEVICE: ${{ inputs.device }}
@@ -112,53 +111,72 @@ jobs:
       fail-fast: false
       matrix:
         device: ${{ fromJSON(needs.devices.outputs.devices) }}
+
     steps:
       - uses: actions/checkout@v7
+
       - uses: actions/download-artifact@v8
         with:
           name: tools
           path: tools
+
       - name: Make the tools runnable
-        run: chmod +x tools/skyward tools/skyward-pack
-      - name: Read the stock build the recovery is made on
+        run: chmod +x tools/skyward tools/skyward-pack tools/system-init
+
+      - name: Read stock build
         id: stock
         run: tools/skyward-pack stock --config "devices/${{ matrix.device }}.toml" >> "$GITHUB_OUTPUT"
-      - name: Restore the stock recovery
+
+      - name: Restore stock recovery
         id: cache
         uses: actions/cache@v6
         with:
           path: stock/recovery.img
           key: stock-recovery-${{ steps.stock.outputs.recovery }}
-      # Only what the recovery partition takes is read of the package,
-      # which is several gigabytes in all.
-      - name: Take the recovery partition out of the stock package
+
+      - name: Extract stock recovery
         if: steps.cache.outputs.cache-hit != 'true'
         run: tools/skyward-pack stock --config "devices/${{ matrix.device }}.toml" --out stock/recovery.img
-      - name: Check the stock recovery
+
+      - name: Check stock recovery
         env:
           RECOVERY: ${{ steps.stock.outputs.recovery }}
         run: echo "$RECOVERY  stock/recovery.img" | sha256sum --check
-      - name: Pack the recovery
+
+      - name: Pack recovery
         id: pack
         env:
           DEVICE: ${{ matrix.device }}
           STOCK: ${{ steps.stock.outputs.version }}
         run: |
-          if [ "$GITHUB_REF_TYPE" = tag ]; then version="$GITHUB_REF_NAME"; else version="${GITHUB_SHA::7}"; fi
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            version="$GITHUB_REF_NAME"
+          else
+            version="${GITHUB_SHA::7}"
+          fi
+
           name="skyward-$version-$DEVICE-$STOCK"
+
           mkdir out
-          tools/skyward-pack recovery --stock stock/recovery.img --binary tools/skyward --system-init tools/system-init \
-            --config "devices/$DEVICE.toml" --font resources/fonts/MiSansVF.ttf --mono resources/fonts/KirkMono-Regular.ttf \
-            --mono-license resources/fonts/KirkMono-OFL.txt --out "out/$name.img"
+
+          tools/skyward-pack recovery \
+            --stock stock/recovery.img \
+            --binary tools/skyward \
+            --system-init tools/system-init \
+            --config "devices/$DEVICE.toml" \
+            --font resources/fonts/MiSansVF.ttf \
+            --mono resources/fonts/KirkMono-Regular.ttf \
+            --mono-license resources/fonts/KirkMono-OFL.txt \
+            --out "out/$name.img"
+
           echo "name=$name" >> "$GITHUB_OUTPUT"
-      # The image is the whole partition, flashed as it is, and most of it
-      # is the room the recovery leaves empty; it is handed out zipped.
-      - name: Zip the image
+
+      - name: Zip recovery
         working-directory: out
         env:
           NAME: ${{ steps.pack.outputs.name }}
         run: zip -9 "$NAME.zip" "$NAME.img"
-      # The artifact takes the zip's name.
+
       - uses: actions/upload-artifact@v7
         with:
           path: out/${{ steps.pack.outputs.name }}.zip
@@ -168,38 +186,70 @@ jobs:
 
   release:
     name: Publish the release
-    if: github.ref_type == 'tag'
     needs: [tag, check, recovery]
+    if: |
+      always() &&
+      needs.check.result == 'success' &&
+      needs.recovery.result == 'success' &&
+      (
+        (github.ref_type == 'tag' && needs.tag.result == 'success') ||
+        github.event_name == 'workflow_dispatch'
+      )
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+
     steps:
-      # The devices' configurations say which phone each zip is for.
       - uses: actions/checkout@v7
-      # Each artifact is a zip, which the download keeps whole under its
-      # name, as it is handed out.
+
       - uses: actions/download-artifact@v8
         with:
           pattern: skyward-*
           path: images
           merge-multiple: true
           skip-decompress: true
+
       - name: Sum the zips
         working-directory: images
         run: sha256sum -- *.zip > SHA256SUMS
-      # Each zip shows on the release as the phone it is for, its model and
-      # then its codename, which is how people look for theirs; a device
-      # whose zip is missing stops the release.
+
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
+          set -euo pipefail
+
+          args=()
           zips=()
+
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            tag="$GITHUB_REF_NAME"
+            version="$GITHUB_REF_NAME"
+          else
+            tag="build-${GITHUB_SHA::7}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+            version="${GITHUB_SHA::7}"
+            args+=(--prerelease --latest=false)
+          fi
+
           for config in devices/*.toml; do
             device=$(basename "$config" .toml)
-            model=$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["device"]["model"])' "$config")
-            zip=$(ls images/skyward-"$GITHUB_REF_NAME"-"$device"-*.zip)
-            zips+=("$zip#$model ($device)")
+
+            for zip in images/skyward-"$version"-"$device"-*.zip; do
+              [ -f "$zip" ] || continue
+
+              model=$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["device"]["model"])' "$config")
+
+              zips+=("$zip#$model ($device)")
+            done
           done
-          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes "${zips[@]}" images/SHA256SUMS
+
+          test "${#zips[@]}" -gt 0
+
+          gh release create "$tag" \
+            --target "$GITHUB_SHA" \
+            --title "Skyward $tag" \
+            --generate-notes \
+            "${args[@]}" \
+            "${zips[@]}" \
+            images/SHA256SUMS
