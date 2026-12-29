@@ -14,8 +14,9 @@ density = 420
 
 [modules]
 sources = ["vendor_boot", "vendor_dlkm", "vendor"]
-# fts_touch_spi.ko is present and listed in the A17 vendor_dlkm modules.load.
-load = ["fts_touch_spi"]
+# Load the Xiaomi touch layer first, following socrates. The A17
+# modules.dep confirms that fts_touch_spi depends on xiaomi_touch.
+load = ["xiaomi_touch", "fts_touch_spi"]
 
 # Touch permissions retained from the original fuxi configuration.
 # All listed paths are also declared by the A17 ODM touchfeature init script.
@@ -61,7 +62,7 @@ paths = [
     "/sys/class/touch/touch_dev/touch_ic_buffer",
 ]
 
-# Apply the stock kernel post-boot tuning before starting touch services.
+# Apply the stock kernel post-boot tuning once.
 [[service]]
 path = "/vendor/bin/sh"
 args = ["/vendor/bin/init.kernel.post_boot.sh"]
@@ -70,18 +71,19 @@ oneshot = true
 user = "root"
 groups = ["root", "system", "wakelock", "graphics"]
 
-# The A17 ODM init script still declares touch_report and touchsensor,
-# but their binaries are absent from /odm/bin in this stock image.
-# Do not launch the two missing programs.
+# The stock ODM init script declares touch_report and touchsensor, but
+# neither binary exists in the scanned A16 or A17 system/odm partitions.
+# Do not launch those missing programs.
 
 # A17 vendor_dlkm modules.load lists qca_cld3_kiwi_v2; the stock vendor
 # image also contains the configured Wi-Fi INI and wpa_supplicant.
+# As in socrates, allow the MAC file in persist to be absent.
 [wlan]
 modules = ["qca_cld3_kiwi_v2"]
 writes = [{ path = "/sys/kernel/cnss/fs_ready", value = "1" }]
 firmware = [
     { name = "wlan/qca_cld/kiwi_v2/WCNSS_qcom_cfg.ini", path = "/vendor/etc/wifi/kiwi_v2/WCNSS_qcom_cfg.ini" },
-    { name = "wlan/qca_cld/kiwi_v2/wlan_mac.bin", partition = "persist", path = "kiwi_v2/wlan_mac.bin" },
+    { name = "wlan/qca_cld/kiwi_v2/wlan_mac.bin", partition = "persist", path = "kiwi_v2/wlan_mac.bin", optional = true },
 ]
 interface = "wlan0"
 supplicant = "/vendor/bin/hw/wpa_supplicant"
@@ -99,7 +101,9 @@ version = "OS4.0.3.0.XMCCNXM"
 package = "https://bkt-sgp-miui-ota-update-alisgp.oss-ap-southeast-1.aliyuncs.com/OS4.0.3.0.XMCCNXM/fuxi-ota_full-OS4.0.3.0.XMCCNXM-user-17.0-7f54af4693.zip"
 recovery = "3ed693b534687bab72943d8384dc97e06968f6f1b8f3a5b870087b4f40f8c907"
 
-# qcom-hv-haptics.ko is present in the A17 vendor_dlkm image.
+# A17 vendor_dlkm contains qcom-hv-haptics.ko and the stock DTBO
+# describes a preloaded effect with ID 0. Keep the fuxi click settings;
+# motor intensity still needs a real-device test.
 [haptics]
 click = 0
 resonance = "/sys/class/qcom-haptics/lra_frequency_hz"
